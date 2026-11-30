@@ -24,6 +24,9 @@ Object.assign(window.App, {
       return alert('Please select at least one topic for your marathon.');
     }
 
+    clearInterval(this.qTimer);
+    clearInterval(this.mockTimer);
+    clearInterval(this.teTimer);
     this.isTimedEndless = true;
     this.isMock = false;
     this.isFullNTA = false;
@@ -103,9 +106,25 @@ Object.assign(window.App, {
       ? ['easy', 'medium', 'hard'][Math.floor(Math.random() * 3)]
       : this.teDifficulty;
 
-    let pool = await db.questions.where('chapter').equals(chap).filter(q => q.difficulty === diff).limit(40).toArray();
-    if (!pool.length) {
-      pool = await db.questions.where('chapter').equals(chap).limit(40).toArray();
+    let pool = [];
+    try {
+      if (window.db && db.questions) {
+        pool = await db.questions.where('chapter').equals(chap).filter(q => q.difficulty === diff).limit(40).toArray();
+        if (!pool.length) {
+          pool = await db.questions.where('chapter').equals(chap).limit(40).toArray();
+        }
+      }
+    } catch (e) {
+      console.warn('Marathon DB query notice:', e);
+    }
+
+    if (!pool.length && window.PREPWISE_SEED_QUESTIONS && window.PREPWISE_SEED_QUESTIONS.length) {
+      pool = window.PREPWISE_SEED_QUESTIONS.filter(q =>
+        q.chapter.toLowerCase() === chap.toLowerCase() && q.difficulty === diff
+      );
+      if (!pool.length) {
+        pool = window.PREPWISE_SEED_QUESTIONS.filter(q => q.chapter.toLowerCase() === chap.toLowerCase());
+      }
     }
 
     let q;
@@ -114,9 +133,13 @@ Object.assign(window.App, {
 
     if (available.length > 0) {
       q = available[Math.floor(Math.random() * available.length)];
+    } else if (typeof this.generate10LakhQuestion === 'function') {
+      const resolvedSubj = (typeof this.findChapterSubject === 'function' && this.findChapterSubject(chap)) || 'Physics';
+      q = this.generate10LakhQuestion(Date.now() + this.session.length, resolvedSubj, chap, null, diff);
     } else {
-      // Procedural on-demand question synthesis
-      q = this.generate10LakhQuestion(Date.now() + this.session.length, 'Physics', chap, null, diff);
+      clearInterval(this.teTimer);
+      alert('No remaining unseen questions in this pool and generator is unavailable.');
+      return;
     }
 
     this.session.push(q);
@@ -206,6 +229,10 @@ Object.assign(window.App, {
 
 
   beginSession(questions, title, isMock, isBlind, durationSec = 12000, isFullNTA = false, isExamMode = false) {
+    clearInterval(this.qTimer);
+    clearInterval(this.mockTimer);
+    clearInterval(this.teTimer);
+    this.isTimedEndless = false;
     this.session = questions;
     this.states = questions.map(() => ({
       picked: null,
@@ -231,8 +258,9 @@ Object.assign(window.App, {
     document.getElementById('practiceEyebrow').textContent = isMock ? 'Official NTA CBT Simulation' : (isExamMode ? 'Mini-Test Simulation (Answers at End)' : (isBlind ? 'Blind Survival Mode' : 'Subtopic Drill'));
     document.getElementById('practiceTitle').textContent = title;
     document.getElementById('confidenceStreakBadge').style.display = isBlind ? 'block' : 'none';
+    const distinctSubjects = new Set(questions.map(q => q.subject).filter(Boolean));
     document.getElementById('cbtPaletteWrap').style.display = (isMock || isExamMode) ? 'block' : 'none';
-    document.getElementById('cbtSubjectTabsWrap').style.display = (isMock && isFullNTA) ? 'block' : 'none';
+    document.getElementById('cbtSubjectTabsWrap').style.display = (isMock && isFullNTA && distinctSubjects.size > 1) ? 'block' : 'none';
     document.getElementById('cbtPacingBadge').style.display = (isMock || isExamMode) ? 'block' : 'none';
 
     const cdEl = document.getElementById('mockCountdown');
@@ -274,9 +302,9 @@ Object.assign(window.App, {
   },
 
   switchSubjectTab(subject) {
-    this.activeSubjectTab = subject;
     const targetIdx = this.session.findIndex(q => q.subject === subject);
     if (targetIdx !== -1) {
+      this.activeSubjectTab = subject;
       this.jumpToQuestion(targetIdx);
     }
   },
@@ -800,7 +828,23 @@ Object.assign(window.App, {
     });
 
     const netMarks = (totalCorrect * 4) - totalWrong;
-    const maxMarks = this.isFullNTA ? 720 : (this.session.length * 4);
+    let maxScorableQuestions = 0;
+    if (this.isFullNTA) {
+      const subjCounts = {};
+      this.session.forEach(q => {
+        const s = q.subject || 'General';
+        if (!subjCounts[s]) subjCounts[s] = { secA: 0, secB: 0 };
+        if (q.section === 'B') subjCounts[s].secB++;
+        else subjCounts[s].secA++;
+      });
+      Object.values(subjCounts).forEach(sc => {
+        maxScorableQuestions += sc.secA + Math.min(10, sc.secB);
+      });
+    } else {
+      maxScorableQuestions = this.session.length;
+    }
+    const maxMarks = Math.max(1, maxScorableQuestions * 4);
+    const sessionType = this.isMock ? (maxMarks === 720 ? 'full_mock' : 'subject_mock') : (this.isExamMode ? 'mini_test' : 'practice');
     const attemptedCount = totalCorrect + totalWrong;
     const accuracy = attemptedCount ? Math.round((totalCorrect / attemptedCount) * 100) : 0;
     const avgPaceSec = attemptedCount ? Math.round(totalTimeSpent / attemptedCount) : 0;
@@ -819,6 +863,7 @@ Object.assign(window.App, {
       maxMarks,
       accuracy,
       isMock: this.isMock,
+      sessionType,
       date: new Date().toLocaleDateString('en-US', { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' })
     });
 
@@ -1297,9 +1342,9 @@ Object.assign(window.App, {
         const cor = `$${aRollStr}\\text{ m/s}^2$`;
         const wrg1 = `$${(10 * Math.sin(Math.PI / 6)).toFixed(2)}\\text{ m/s}^2$`;
         const wrg2 = `$${((10 * Math.sin(Math.PI / 6)) / (1 + 1/2)).toFixed(2)}\\text{ m/s}^2$`;
-        const wrg3 = `$${(aRoll * 1.4).toFixed(2)}\\text{ m/s}^2$`;
-        opts = this.shuffle([...new Set([cor, wrg1, wrg2, wrg3])]);
-        correctIdx = opts.indexOf(cor);
+        const wrg3 = `$${(aRoll / 2).toFixed(2)}\\text{ m/s}^2$`;
+        opts = [cor, wrg1, wrg2, wrg3];
+        correctIdx = 0;
         principle = 'Acceleration of body rolling down an incline without slipping: $a = \\frac{g\\sin\\theta}{1 + k^2/R^2}$, where $k^2/R^2 = 2/5$ for a solid sphere.';
         steps = `$$a = \\frac{10 \\times \\sin 30^\\circ}{1 + \\frac{2}{5}} = \\frac{5}{1.4} = ${aRollStr}\\text{ m/s}^2.$$`;
         traps = 'Option B calculates frictionless sliding ($g\\sin\\theta = 5\\text{ m/s}^2$); Option C uses cylinder/disc formula ($k^2/R^2 = 1/2$).';
@@ -1376,7 +1421,8 @@ Object.assign(window.App, {
         qText = `Monochromatic photons of energy $E = ${ePhoton}\\text{ eV}$ strike a clean photosensitive cesium metal surface with work function $\\phi_0 = ${phi}\\text{ eV}$. What is the stopping potential ($V_0$) required to halt all photoelectrons?`;
         const cor = `$V_0 = ${kMax}\\text{ V}$`;
         const wrg1 = `$V_0 = ${(ePhoton).toFixed(2)}\\text{ V}$`;
-        const wrg2 = `$V_0 = ${(phi).toFixed(2)}\\text{ V}$`;
+        const wrg2Val = Math.abs(Number(kMax) - phi) < 0.01 ? (phi + 0.5) : phi;
+        const wrg2 = `$V_0 = ${wrg2Val.toFixed(2)}\\text{ V}$`;
         const wrg3 = `$V_0 = ${(Number(kMax) / 2).toFixed(2)}\\text{ V}$`;
         opts = this.shuffle([...new Set([cor, wrg1, wrg2, wrg3])]);
         correctIdx = opts.indexOf(cor);
@@ -1470,7 +1516,7 @@ Object.assign(window.App, {
         const T = Math.round((40 * 1000) / 100);
         const cor = `$T > ${T}\\text{ K}$ ($${T - 273}^\\circ\\text{C}$)`;
         const wrg1 = `$T < ${T}\\text{ K}$`;
-        const wrg2 = `$T > 400\\text{ K}$`;
+        const wrg2 = `$T > 0.4\\text{ K}$`;
         const wrg3 = `$T > 250\\text{ K}$`;
         opts = this.shuffle([...new Set([cor, wrg1, wrg2, wrg3])]);
         correctIdx = opts.indexOf(cor);
@@ -1533,7 +1579,7 @@ Object.assign(window.App, {
         correctIdx = opts.indexOf(cor);
         principle = 'Chargaff\'s equivalence rules: in duplex DNA, $A = T$ and $G = C$, hence $A + C = 50\\%$.';
         steps = `$$A = ${aPct}\\% \\implies T = ${aPct}\\% \\implies (A + T) = ${aPct * 2}\\%.$$<br>$$(G + C) = 100\\% - ${aPct * 2}\\% = ${100 - aPct * 2}\\% \\implies C = \\frac{${100 - aPct * 2}}{2} = ${cPct}\\%.$$`;
-        traps = 'Marking ${aPct}% confuses Thymine (which equals Adenine) with Cytosine.';
+        traps = `Marking ${aPct}% confuses Thymine (which equals Adenine) with Cytosine.`;
         hint = 'Remember in double-stranded DNA: $A + C = G + T = 50\%$.';
       } else if (type === 3) {
         chap = 'Cell Cycle and Cell Division'; st = 'Meiosis I Prophase I & Crossing Over';
@@ -1579,7 +1625,7 @@ Object.assign(window.App, {
         correctIdx = opts.indexOf(cor);
         principle = 'Hardy-Weinberg equilibrium equation: $p^2 + 2pq + q^2 = 1$, where heterozygous carrier frequency is $2pq$.';
         steps = `Given $q = ${qVal.toFixed(1)} \\implies p = 1 - ${qVal.toFixed(1)} = ${pVal.toFixed(1)}$.<br>$$2pq = 2(${pVal.toFixed(1)})(${qVal.toFixed(1)}) = ${(2 * pVal * qVal).toFixed(2)} \\implies ${carrierPct}\\%.`;
-        traps = 'Forgetting coefficient 2 yields $pq$ (${Math.round(pVal * qVal * 100)}%), a classic distractor.';
+        traps = `Forgetting coefficient 2 yields $pq$ (${Math.round(pVal * qVal * 100)}%), a classic distractor.`;
         hint = 'Find $p = 1 - q$, then compute carrier frequency $2pq$.';
       } else if (type === 1) {
         chap = 'Excretory Products and Their Elimination'; st = 'Urine Formation & Counter-Current Mechanism';
@@ -1626,6 +1672,22 @@ Object.assign(window.App, {
       }
     }
 
+    // Guarantee 4 unique options and valid correct_option across all branches
+    const corText = opts[correctIdx];
+    const dedupOpts = [...new Set(opts.filter(Boolean))];
+    let padStep = 1;
+    while (dedupOpts.length < 4) {
+      const filler = `None of the above (${padStep})`;
+      if (!dedupOpts.includes(filler)) dedupOpts.push(filler);
+      padStep++;
+    }
+    opts = this.shuffle(dedupOpts.slice(0, 4));
+    correctIdx = opts.indexOf(corText);
+    if (correctIdx === -1) {
+      opts[0] = corText;
+      correctIdx = 0;
+    }
+
     const sol = `
       <div class='sol-section sol-principle'><b>📖 Core NCERT Principle:</b> ${principle}</div>
       <div class='sol-section sol-step' style='margin-top:8px;'><b>⚡ Step-by-Step Derivation & Logic:</b><br>${steps}</div>
@@ -1660,206 +1722,5 @@ Object.assign(window.App, {
       questions.push(this.generateProceduralQuestion(subject));
     }
     this.beginSession(questions, `⚡ Infinite Practice Mode (${subject === 'ALL' ? 'Multi-Subject' : subject} · 60% Hard)`, false, false);
-  },
-
-  // ==================== TIMED ENDLESS MARATHON ENGINE ====================
-  isTimedEndless: false,
-  teTimer: null,
-  teSecLeft: 3600,
-  teTotalSec: 3600,
-  teAttemptsCount: 0,
-  teCorrectCount: 0,
-  teWrongCount: 0,
-  teChapters: [],
-  teDifficulty: 'random',
-
-  async startTimedEndlessSession() {
-    await this.ensureReady();
-    const customMins = parseInt(document.getElementById('teCustomMinutes')?.value, 10);
-    const durationMins = (customMins && customMins > 0) ? customMins : 60;
-    const diff = document.querySelector('input[name=teDiff]:checked')?.value || 'random';
-    
-    if (!this.teSelectedChapters || this.teSelectedChapters.size === 0) {
-      return alert('Please select at least one topic for your marathon.');
-    }
-
-    this.isTimedEndless = true;
-    this.isMock = false;
-    this.isFullNTA = false;
-    this.isBlind = false;
-    this.teDurationSec = durationMins * 60;
-    this.teSecLeft = durationMins * 60;
-    this.teChapters = Array.from(this.teSelectedChapters);
-    this.teDifficulty = diff;
-    this.teAttemptsCount = 0;
-    this.teCorrectCount = 0;
-    this.teWrongCount = 0;
-    this.streak = 0;
-    this.session = [];
-    this.states = [];
-    this.index = 0;
-
-    this.showView('practice');
-    document.getElementById('practiceEyebrow').textContent = `⏱ Timed Marathon (${durationMins} Mins)`;
-    document.getElementById('practiceTitle').textContent = `${this.teChapters.length} Selected Topics (${diff.toUpperCase()})`;
-    
-    // UI elements
-    const finishBtn = document.getElementById('teEarlyFinishBtn');
-    if (finishBtn) finishBtn.style.display = 'block';
-    const cdEl = document.getElementById('mockCountdown');
-    if (cdEl) {
-      cdEl.style.display = 'block';
-      cdEl.classList.remove('timer-pulse-red');
-    }
-    const paceEl = document.getElementById('cbtPacingBadge');
-    if (paceEl) {
-      paceEl.style.display = 'block';
-      paceEl.textContent = '⏱️ Pacing: 0s / Q';
-    }
-
-    document.getElementById('cbtPaletteWrap').style.display = 'none';
-    document.getElementById('cbtSubjectTabsWrap').style.display = 'none';
-    document.getElementById('confidenceStreakBadge').style.display = 'none';
-
-    // Start countdown timer
-    clearInterval(this.teTimer);
-    clearInterval(this.mockTimer);
-    this.teTimer = setInterval(() => {
-      this.teSecLeft--;
-      const hours = Math.floor(this.teSecLeft / 3600);
-      const mins = Math.floor((this.teSecLeft % 3600) / 60);
-      const secs = String(this.teSecLeft % 60).padStart(2, '0');
-      if (cdEl) {
-        cdEl.textContent = hours > 0 ? `${hours}:${String(mins).padStart(2,'0')}:${secs}` : `${mins}:${secs}`;
-        if (this.teSecLeft <= 300) {
-          cdEl.classList.add('timer-pulse-red');
-        }
-      }
-
-      // Update live pacing
-      if (this.teAttemptsCount > 0 && paceEl) {
-        const elapsed = this.teDurationSec - this.teSecLeft;
-        const avg = Math.round(elapsed / this.teAttemptsCount);
-        paceEl.textContent = `⏱️ Pace: ${avg}s/Q (${this.teAttemptsCount} Qs Attempted)`;
-      }
-
-      if (this.teSecLeft <= 0) {
-        clearInterval(this.teTimer);
-        alert('⏱ Marathon time is up! Submitting your marathon results.');
-        this.finishTimedEndlessSession();
-      }
-    }, 1000);
-
-    // Load first question
-    await this.loadNextTimedEndlessQuestion();
-  },
-
-  async loadNextTimedEndlessQuestion() {
-    const chap = this.teChapters[Math.floor(Math.random() * this.teChapters.length)];
-    await this.ensureChapterLoaded(chap);
-
-    const diff = (this.teDifficulty === 'random')
-      ? ['easy', 'medium', 'hard'][Math.floor(Math.random() * 3)]
-      : this.teDifficulty;
-
-    let pool = await db.questions.where('chapter').equals(chap).filter(q => q.difficulty === diff).limit(40).toArray();
-    if (!pool.length) {
-      pool = await db.questions.where('chapter').equals(chap).limit(40).toArray();
-    }
-
-    let q;
-    const usedIds = new Set(this.session.map(sq => sq.id));
-    const available = pool.filter(cand => !usedIds.has(cand.id));
-
-    if (available.length > 0) {
-      q = available[Math.floor(Math.random() * available.length)];
-    } else {
-      // Procedural on-demand question synthesis
-      q = this.generate10LakhQuestion(Date.now() + this.session.length, 'Physics', chap, null, diff);
-    }
-
-    this.session.push(q);
-    this.states.push({
-      picked: null,
-      locked: false,
-      review: false,
-      visited: true,
-      timeSpent: 0,
-      unlockedHints: 0,
-      hintsCollapsed: false,
-      showFullSolution: false
-    });
-
-    this.renderQuestion();
-  },
-
-  async finishTimedEndlessSession() {
-    clearInterval(this.teTimer);
-    clearInterval(this.qTimer);
-
-    const finishBtn = document.getElementById('teEarlyFinishBtn');
-    if (finishBtn) finishBtn.style.display = 'none';
-
-    const elapsedSec = Math.max(1, this.teDurationSec - this.teSecLeft);
-    const durationMins = Math.round(elapsedSec / 60) || 1;
-    const totalQ = this.teAttemptsCount;
-    const cor = this.teCorrectCount;
-    const wrg = this.teWrongCount;
-    const net = (cor * 4) - wrg;
-    const acc = totalQ ? Math.round((cor / totalQ) * 100) : 0;
-    const avgPace = totalQ ? Math.round(elapsedSec / totalQ) : 0;
-
-    await db.sessions.add({
-      title: `⏱ Timed Marathon (${durationMins}m)`,
-      netMarks: net,
-      maxMarks: Math.max(1, totalQ * 4),
-      accuracy: acc,
-      isMock: false,
-      date: new Date().toLocaleDateString('en-GB')
-    });
-
-    await this.updateTopStats();
-
-    // Show summary modal
-    const modal = document.getElementById('timedEndlessSummaryModal');
-    const body = document.getElementById('teModalBody');
-    if (modal && body) {
-      body.innerHTML = `
-        <div style="display:grid;grid-template-columns:repeat(auto-fit, minmax(140px, 1fr));gap:12px;margin-bottom:18px;">
-          <div style="background:var(--paper);border:1px solid var(--line);border-radius:10px;padding:12px;text-align:center;">
-            <small style="color:var(--muted)">Questions Done</small>
-            <div style="font-size:26px;font-weight:800;font-family:'Space Grotesk'">${totalQ}</div>
-          </div>
-          <div style="background:#f0fdf4;border:1px solid #bbf7d0;border-radius:10px;padding:12px;text-align:center;">
-            <small style="color:#166534">Correct (+4)</small>
-            <div style="font-size:26px;font-weight:800;color:var(--emerald);font-family:'Space Grotesk'">${cor}</div>
-          </div>
-          <div style="background:#fff1f2;border:1px solid #fecdd3;border-radius:10px;padding:12px;text-align:center;">
-            <small style="color:#9f1239">Wrong (-1)</small>
-            <div style="font-size:26px;font-weight:800;color:var(--red);font-family:'Space Grotesk'">${wrg}</div>
-          </div>
-          <div style="background:#eff6ff;border:1px solid #bfdbfe;border-radius:10px;padding:12px;text-align:center;">
-            <small style="color:#1e40af">Accuracy</small>
-            <div style="font-size:26px;font-weight:800;color:#0284c7;font-family:'Space Grotesk'">${acc}%</div>
-          </div>
-          <div style="background:#faf5ff;border:1px solid #e9d5ff;border-radius:10px;padding:12px;text-align:center;">
-            <small style="color:#6b21a8">Net Score</small>
-            <div style="font-size:26px;font-weight:800;color:var(--purple);font-family:'Space Grotesk'">${net} pts</div>
-          </div>
-          <div style="background:#fefce8;border:1px solid #fef08a;border-radius:10px;padding:12px;text-align:center;">
-            <small style="color:#854d0e">Avg Pacing</small>
-            <div style="font-size:26px;font-weight:800;color:#b45309;font-family:'Space Grotesk'">${avgPace}s / Q</div>
-          </div>
-        </div>
-
-        <div style="background:#f8fafc;border:1px solid var(--line);border-radius:10px;padding:14px;font-size:13.5px;line-height:1.5;">
-          <b>Marathon Summary:</b> Practiced continuously across <b>${this.teChapters.length} topics</b> for <b>${durationMins} minutes</b>.
-          ${wrg > 0 ? `<br><span style="color:var(--red)">• ${wrg} mistakes were automatically logged into your Mistake Vault for root-cause tagging and revision.</span>` : '<br><span style="color:var(--emerald)">• Clean sheet! Zero negative mark bleed in this entire marathon.</span>'}
-        </div>
-      `;
-      modal.style.display = 'flex';
-    }
-
-    this.isTimedEndless = false;
   }
 });

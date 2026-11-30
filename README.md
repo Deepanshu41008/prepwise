@@ -10,7 +10,7 @@ An offline-first, production-grade NEET-UG practice, testing, and cognitive diag
 Simply **double-click** `index.html` in your file explorer to open it in Chrome, Edge, Brave, or Firefox.
 - **Pre-loaded with 564,000 authentic master questions (5.64 Lakh Qs)** across all 81 NCERT chapters for Class 11 and Class 12 (Physics, Chemistry, Botany, and Zoology) and 705 micro-subtopics.
 - **Fast 50ms Initial Boot**: Instant launch with 24,675 core starter pack, dynamic zero-CORS chapter shard loading, and 1-click vault caching.
-- **100% Offline-Ready & Zero-CORS**: Runs natively over `file:///` without browser security/CORS errors or network dependencies.
+- **Offline-Ready & Zero-CORS**: Runs natively over `file:///` using a built-in native IndexedDB + in-memory fallback when offline (optional CDN enhancements for Dexie, KaTeX math rendering, and Google Fonts load automatically when connected).
 
 ### Option 2: Run with a Local Web Server
 If you prefer running via `localhost`:

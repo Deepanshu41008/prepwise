@@ -24,56 +24,71 @@ Object.assign(window.App, {
   ingestPromise: null,
   activeSubjectTab: 'Physics',
 
-  async init() {
-    // 1. Instant boot: Read metadata hierarchy (< 5ms, 0 RAM overhead)
-    let metaObj = window.PREPWISE_HIERARCHY_META;
-    if (!metaObj || !metaObj.classes || Object.keys(metaObj.classes).length === 0) {
+  init() {
+    if (this._activeInitPromise) return this._activeInitPromise;
+    this._hasBooted = true;
+    this._activeInitPromise = (async () => {
       try {
-        const res = await fetch('data/hierarchy_meta.json');
-        if (res.ok) {
-          metaObj = await res.json();
-          window.PREPWISE_HIERARCHY_META = metaObj;
-        }
-      } catch (e) {
-        console.warn('Hierarchy fetch fallback notice:', e);
-      }
-    }
-    this.hierarchy = (metaObj && metaObj.classes) ? metaObj.classes : {};
-    this.renderDashboard();
-    this.initCascadeDropdowns();
-
-    // 2. Check IndexedDB question count and bank version on disk
-    try {
-      if (window.db && db.questions) {
-        const storedCount = await db.questions.count();
-        this.updateBadgeCounts(storedCount);
-
-        const CURRENT_VERSION = '2025_ULTIMA_V4_564K';
-        const versionRec = await db.meta.get('bank_version');
-
-        if (!versionRec || versionRec.version !== CURRENT_VERSION || storedCount === 0) {
-          // Upgrade or fresh run: clear previous stale questions and load new master bank
-          await db.questions.clear();
-          await this.ingestSeedPack();
-          await db.meta.put({ key: 'bank_version', version: CURRENT_VERSION });
-        } else {
-          if (window.PREPWISE_SEED_QUESTIONS) {
-            delete window.PREPWISE_SEED_QUESTIONS;
+        // 1. Instant boot: Read metadata hierarchy (< 5ms, 0 RAM overhead)
+        let metaObj = window.PREPWISE_HIERARCHY_META;
+        if (!metaObj || !metaObj.classes || Object.keys(metaObj.classes).length === 0) {
+          try {
+            const res = await fetch('data/hierarchy_meta.json');
+            if (res.ok) {
+              metaObj = await res.json();
+              window.PREPWISE_HIERARCHY_META = metaObj;
+            }
+          } catch (e) {
+            console.warn('Hierarchy fetch fallback notice:', e);
           }
         }
-      }
-    } catch (e) {
-      console.warn('Database boot notice:', e);
-    }
+        this.hierarchy = (metaObj && metaObj.classes) ? metaObj.classes : {};
+        this.renderDashboard();
+        this.initCascadeDropdowns();
 
-    try {
-      await this.updateTopStats();
-      await this.updateMockKpis();
-      if (typeof this.initPlanner === 'function') this.initPlanner();
-      if (typeof this.renderSmartConceptNudge === 'function') this.renderSmartConceptNudge();
-    } catch (e) {
-      console.warn('Stats update notice:', e);
-    }
+        // 1b. Render user stats & nudges right away before background seed ingestion
+        try {
+          await this.updateTopStats();
+          await this.updateMockKpis();
+          if (typeof this.initPlanner === 'function') this.initPlanner();
+          if (typeof this.renderSmartConceptNudge === 'function') this.renderSmartConceptNudge();
+        } catch (e) {
+          console.warn('Stats update notice:', e);
+        }
+
+        // 2. Check IndexedDB question count and bank version on disk
+        try {
+          if (window.db && db.questions) {
+            const storedCount = await db.questions.count();
+            this.updateBadgeCounts(storedCount);
+
+            const CURRENT_VERSION = '2025_ULTIMA_V4_564K';
+            const versionRec = await db.meta.get('bank_version');
+
+            if (!versionRec || versionRec.version !== CURRENT_VERSION || storedCount === 0) {
+              // Upgrade or fresh run: clear previous stale questions and shard markers, then load master bank
+              await db.meta.delete('bank_version');
+              if (typeof this.clearQuestionBank === 'function') {
+                await this.clearQuestionBank();
+              } else {
+                await db.questions.clear();
+              }
+              await this.ingestSeedPack();
+              await db.meta.put({ key: 'bank_version', version: CURRENT_VERSION });
+            } else {
+              if (window.PREPWISE_SEED_QUESTIONS) {
+                delete window.PREPWISE_SEED_QUESTIONS;
+              }
+            }
+          }
+        } catch (e) {
+          console.warn('Database boot notice:', e);
+        }
+      } finally {
+        this._activeInitPromise = null;
+      }
+    })();
+    return this._activeInitPromise;
   },
 
   showLoading(msg = 'Preparing Questions... 🎯') {
@@ -178,7 +193,7 @@ Object.assign(window.App, {
                 ${extraContainer}
               </div>
               <div class="topic-card-actions">
-                <button class="topic-drill-btn primary-drill-btn" onclick="event.stopPropagation();App.startInstantChapterPractice('${safeChap}')" title="Instantly start 15 questions from ${safeChap}">
+                <button class="topic-drill-btn primary-drill-btn" onclick="event.stopPropagation();App.startInstantChapterPractice('${safeChap}', 15, '${safeSubj}')" title="Instantly start 15 questions from ${safeChap}">
                   ▶ Start Practice (15 Qs)
                 </button>
                 <button class="secondary-drill-btn" onclick="event.stopPropagation();App.openSetup('${cls}','${safeSubj}','${safeChap}')" title="Configure custom drill with difficulty & question count">
@@ -207,13 +222,16 @@ Object.assign(window.App, {
 
   onTopicCardClick(el) {
     const chap = decodeURIComponent(el.dataset.chap);
-    this.startInstantChapterPractice(chap);
+    const subj = el.dataset.subj ? decodeURIComponent(el.dataset.subj) : null;
+    this.startInstantChapterPractice(chap, 15, subj);
   },
 
   onChipClick(el) {
     const chap = decodeURIComponent(el.dataset.chap);
     const st = decodeURIComponent(el.dataset.st);
-    this.quickSubtopicDrill(chap, st);
+    const parentTopic = typeof el.closest === 'function' ? el.closest('.topic') : null;
+    const subj = parentTopic && parentTopic.dataset?.subj ? decodeURIComponent(parentTopic.dataset.subj) : null;
+    this.quickSubtopicDrill(chap, st, subj);
   },
 
   toggleChapterSubtopics(btn) {
@@ -309,12 +327,13 @@ Object.assign(window.App, {
     }
   },
 
-  findChapterFile(chapName) {
+  findChapterFile(chapName, subjName = null) {
     if (!chapName) return null;
     const meta = window.PREPWISE_HIERARCHY_META || {};
     const classes = meta.classes || this.hierarchy || {};
     for (const cls in classes) {
       for (const subj in classes[cls]) {
+        if (subjName && subj.toLowerCase() !== subjName.toLowerCase()) continue;
         for (const chap in classes[cls][subj]) {
           if (chap.toLowerCase() === chapName.toLowerCase()) {
             return classes[cls][subj][chap].file;
@@ -325,10 +344,26 @@ Object.assign(window.App, {
     return null;
   },
 
-  async ensureChapterLoaded(chapName) {
+  findChapterSubject(chapName) {
+    if (!chapName) return null;
+    const meta = window.PREPWISE_HIERARCHY_META || {};
+    const classes = meta.classes || this.hierarchy || {};
+    for (const cls in classes) {
+      for (const subj in classes[cls]) {
+        for (const chap in classes[cls][subj]) {
+          if (chap.toLowerCase() === chapName.toLowerCase()) {
+            return subj;
+          }
+        }
+      }
+    }
+    return null;
+  },
+
+  async ensureChapterLoaded(chapName, subjName = null) {
     if (!chapName || chapName === 'ALL') return;
     try {
-      const file = this.findChapterFile(chapName);
+      const file = this.findChapterFile(chapName, subjName);
       if (file) {
         await this.loadChapterShard(file);
       }
@@ -337,30 +372,34 @@ Object.assign(window.App, {
     }
   },
 
-  async startInstantChapterPractice(chapName, count = 15) {
-    this.showLoading(`Loading ${chapName} (15 Qs)... 🎯`);
+  async startInstantChapterPractice(chapName, count = 15, subjName = null) {
+    this.showLoading(`Loading ${chapName} (${count} Qs)... 🎯`);
     try {
+      if (typeof this.ensureReady === 'function') await this.ensureReady();
+      const subjFilter = (q) => !subjName || (q.subject || '').toLowerCase() === subjName.toLowerCase();
       let pool = [];
 
       // 1. Instant response: query in-memory seed questions (< 5ms response!)
       if (window.PREPWISE_SEED_QUESTIONS && window.PREPWISE_SEED_QUESTIONS.length) {
-        pool = window.PREPWISE_SEED_QUESTIONS.filter(q => q.chapter.toLowerCase() === chapName.toLowerCase());
+        pool = window.PREPWISE_SEED_QUESTIONS.filter(q =>
+          q.chapter.toLowerCase() === chapName.toLowerCase() && subjFilter(q)
+        );
       }
 
       if (pool.length >= count) {
         this.hideLoading();
         const selected = this.shuffle(pool).slice(0, count);
-        this.beginSession(selected, `${chapName} Practice (15 Qs)`, false, false);
+        this.beginSession(selected, `${chapName} Practice (${selected.length} Qs)`, false, false);
         return;
       }
 
       // 2. Query IndexedDB
       try {
-        const dbPool = await db.questions.where('chapter').equals(chapName).limit(count * 2).toArray();
+        const dbPool = (await db.questions.where('chapter').equals(chapName).limit(count * 3).toArray()).filter(subjFilter);
         if (dbPool.length >= count) {
           this.hideLoading();
           const selected = this.shuffle(dbPool).slice(0, count);
-          this.beginSession(selected, `${chapName} Practice (15 Qs)`, false, false);
+          this.beginSession(selected, `${chapName} Practice (${selected.length} Qs)`, false, false);
           return;
         }
       } catch (dbErr) {
@@ -368,14 +407,14 @@ Object.assign(window.App, {
       }
 
       // 3. Dynamic shard fetch
-      const file = this.findChapterFile(chapName);
+      const file = this.findChapterFile(chapName, subjName);
       if (file) {
         await this.loadChapterShard(file);
-        const freshPool = await db.questions.where('chapter').equals(chapName).limit(count * 2).toArray();
+        const freshPool = (await db.questions.where('chapter').equals(chapName).limit(count * 3).toArray()).filter(subjFilter);
         if (freshPool.length > 0) {
           this.hideLoading();
           const selected = this.shuffle(freshPool).slice(0, count);
-          this.beginSession(selected, `${chapName} Practice (15 Qs)`, false, false);
+          this.beginSession(selected, `${chapName} Practice (${selected.length} Qs)`, false, false);
           return;
         }
       }
@@ -402,26 +441,33 @@ Object.assign(window.App, {
     }
   },
 
-  async quickSubtopicDrill(chap, subtopic) {
+  async quickSubtopicDrill(chap, subtopic, subjName = null) {
     this.showLoading(`Loading ${subtopic}... 🎯`);
     try {
+      if (typeof this.ensureReady === 'function') await this.ensureReady();
+      const subjFilter = (q) => !subjName || (q.subject || '').toLowerCase() === subjName.toLowerCase();
       let pool = [];
       if (window.PREPWISE_SEED_QUESTIONS && window.PREPWISE_SEED_QUESTIONS.length) {
-        pool = window.PREPWISE_SEED_QUESTIONS.filter(q => 
-          q.chapter.toLowerCase() === chap.toLowerCase() && 
-          q.subtopic.toLowerCase() === subtopic.toLowerCase()
+        pool = window.PREPWISE_SEED_QUESTIONS.filter(q =>
+          q.chapter.toLowerCase() === chap.toLowerCase() &&
+          q.subtopic.toLowerCase() === subtopic.toLowerCase() &&
+          subjFilter(q)
         );
       }
 
       if (pool.length < 15) {
-        await this.ensureChapterLoaded(chap);
-        const dbPool = await db.questions.where('[chapter+subtopic]').equals([chap, subtopic]).limit(30).toArray();
-        pool = [...pool, ...dbPool];
+        await this.ensureChapterLoaded(chap, subjName);
+        const dbPool = (await db.questions.where('[chapter+subtopic]').equals([chap, subtopic]).limit(45).toArray()).filter(subjFilter);
+        const dedup = new Map();
+        [...pool, ...dbPool].forEach(q => dedup.set(q.id, q));
+        pool = [...dedup.values()];
       }
 
       this.hideLoading();
       if (!pool.length) {
-        const fallback = (window.PREPWISE_SEED_QUESTIONS || []).filter(q => q.chapter.toLowerCase() === chap.toLowerCase());
+        const fallback = (window.PREPWISE_SEED_QUESTIONS || []).filter(q =>
+          q.chapter.toLowerCase() === chap.toLowerCase() && subjFilter(q)
+        );
         if (fallback.length) {
           return this.beginSession(this.shuffle(fallback).slice(0, 15), `${chap} Practice`, false, false);
         }
@@ -1147,7 +1193,7 @@ Object.assign(window.App, {
 // Robust Application Boot Controller
 (function() {
   function bootPrepwise() {
-    if (window.App && typeof App.init === 'function') {
+    if (window.App && typeof App.init === 'function' && !App._hasBooted) {
       App.init().catch(function(e) { console.error('App.init boot notice:', e); });
     }
   }
